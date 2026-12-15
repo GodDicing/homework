@@ -15,7 +15,7 @@
     python ising2d_mc.py
 
 输出：
-    data/*.npz
+    data/*.csv
     results.txt
     report.md
     figures/*.png
@@ -34,7 +34,10 @@ import matplotlib.pyplot as plt
 
 try:
     from numba import njit
-except ImportError:  # 允许在没有 numba 的环境运行，但会非常慢
+    HAS_NUMBA = True
+except ImportError:  # 没有 numba 时使用向量化 NumPy 版本
+    HAS_NUMBA = False
+
     def njit(*args, **kwargs):
         def deco(func):
             return func
@@ -213,6 +216,91 @@ def run_ising(
 
 
 # ---------------------------------------------------------------------------
+# 无 numba 时的向量化 NumPy 实现
+# ---------------------------------------------------------------------------
+def fill_ghosts_numpy(lat: np.ndarray, L: int) -> None:
+    lat[1:L + 1, 0] = lat[1:L + 1, L]
+    lat[1:L + 1, L + 1] = lat[1:L + 1, 1]
+    lat[0, 1:L + 1] = lat[L, 1:L + 1]
+    lat[L + 1, 1:L + 1] = lat[1, 1:L + 1]
+
+
+def run_ising_numpy(
+    L: int,
+    T: float,
+    seed: int,
+    n_eq: int,
+    n_meas: int,
+    h: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """checkerboard 的 NumPy 向量化实现，作为 numba 不可用时的后备。"""
+    np.random.seed(seed)
+    lat = np.zeros((L + 2, L + 2), dtype=np.int8)
+    lat[1:L + 1, 1:L + 1] = np.random.choice(
+        np.array([-1, 1], dtype=np.int8), size=(L, L)
+    )
+    fill_ghosts_numpy(lat, L)
+
+    idx = np.indices((L, L))
+    masks = [
+        ((idx[0] + idx[1]) & 1) == 0,
+        ((idx[0] + idx[1]) & 1) == 1,
+    ]
+
+    s = lat[1:L + 1, 1:L + 1]
+    M = int(s.sum())
+    E = float(
+        -np.sum(s * (lat[2:L + 2, 1:L + 1] + lat[1:L + 1, 2:L + 2]))
+        - h * M
+    )
+    beta = 1.0 / T
+
+    def sweep(E: float, M: int) -> tuple[float, int]:
+        for parity in range(2):
+            s = lat[1:L + 1, 1:L + 1]
+            nb = (
+                lat[2:L + 2, 1:L + 1]
+                + lat[0:L, 1:L + 1]
+                + lat[1:L + 1, 2:L + 2]
+                + lat[1:L + 1, 0:L]
+            )
+            dE = 2.0 * s * (nb + h)
+            rand = np.random.random((L, L))
+            accept = masks[parity] & ((dE <= 0.0) | (rand < np.exp(-beta * dE)))
+            old = s[accept].copy()
+            s[accept] = -old
+            E += float(np.sum(dE[accept]))
+            M -= int(2 * np.sum(old))
+            fill_ghosts_numpy(lat, L)
+        return E, M
+
+    for _ in range(n_eq):
+        E, M = sweep(E, M)
+
+    Ms = np.empty(n_meas, dtype=np.float64)
+    Es = np.empty(n_meas, dtype=np.float64)
+    for k in range(n_meas):
+        E, M = sweep(E, M)
+        Ms[k] = M
+        Es[k] = E
+
+    return Ms, Es
+
+
+def run_ising_any(
+    L: int,
+    T: float,
+    seed: int,
+    n_eq: int,
+    n_meas: int,
+    h: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    if HAS_NUMBA:
+        return run_ising(L, T, seed, n_eq, n_meas, h)
+    return run_ising_numpy(L, T, seed, n_eq, n_meas, h)
+
+
+# ---------------------------------------------------------------------------
 # 数据分析工具
 # ---------------------------------------------------------------------------
 def mean_sem(vals: list[float]) -> tuple[float, float]:
@@ -251,7 +339,7 @@ def fit_power(
     tmax: float,
     side: str,
 ) -> dict:
-    """对 y ~ |t|^s 做对数拟合；side='below'、'above' 或 'both'。"""
+    """对 y ~ |t|^s 做对数拟合；side='below' 或 'above' 或 'both'。"""
     t = (T - tc) / tc
     at = np.abs(t)
     mask = (at >= tmin) & (at <= tmax)
@@ -260,13 +348,9 @@ def fit_power(
     elif side == "above":
         mask &= T > tc
     if mask.sum() < 3:
-        return {
-            "slope": float("nan"),
-            "intercept": float("nan"),
-            "slope_err": float("nan"),
-            "r2": float("nan"),
-            "n": int(mask.sum()),
-        }
+        return {"slope": float("nan"), "intercept": float("nan"),
+                "slope_err": float("nan"), "r2": float("nan"),
+                "n": int(mask.sum())}
     fit = fit_line(np.log(at[mask]), np.log(y[mask]))
     fit["n"] = int(mask.sum())
     fit["tmin"] = tmin
@@ -316,7 +400,7 @@ def collapse_spread(x: np.ndarray, y: np.ndarray) -> float:
 # ---------------------------------------------------------------------------
 def collect_task1(data_dir: Path) -> dict:
     """
-    返回 runs[(L,T,seed)] = 观测均值字典，并保存原始 M,E 数组。
+    返回 runs[(L,T,seed)] = 观测均值字典，并保存每个 sweep 的 CSV 数据。
     """
     runs: dict[tuple[int, float, int], dict] = {}
     data_dir.mkdir(exist_ok=True)
@@ -325,7 +409,34 @@ def collect_task1(data_dir: Path) -> dict:
         N = L * L
         for T in T_GRID:
             for seed in SEEDS:
-                Ms, Es = run_ising(L, T, seed, N_EQ, N_MEAS, 0.0)
+                csv_path = data_dir / f"L{L}_T{T:.2f}_s{seed}.csv"
+                loaded = False
+                Ms = None
+                Es = None
+                if csv_path.exists():
+                    try:
+                        arr = np.loadtxt(csv_path, delimiter=",", skiprows=1, ndmin=2)
+                        if arr.shape[0] == N_MEAS and arr.shape[1] >= 5:
+                            Ms = arr[:, 0]
+                            Es = arr[:, 4]
+                            loaded = True
+                    except Exception:
+                        loaded = False
+
+                if not loaded:
+                    Ms, Es = run_ising_any(L, T, seed, N_EQ, N_MEAS, 0.0)
+                    raw = np.column_stack(
+                        [Ms, np.abs(Ms), Ms * Ms, Ms ** 4, Es, Es * Es]
+                    )
+                    np.savetxt(
+                        csv_path,
+                        raw,
+                        delimiter=",",
+                        header="M,absM,M2,M4,E,E2",
+                        comments="",
+                        fmt="%.6g",
+                    )
+
                 m_abs = float(np.mean(np.abs(Ms)) / N)
                 m2 = float(np.mean(Ms * Ms) / (N * N))
                 m4 = float(np.mean(Ms ** 4) / (N ** 4))
@@ -347,15 +458,6 @@ def collect_task1(data_dir: Path) -> dict:
                     "m_first": float(np.mean(np.abs(Ms[: len(Ms) // 2])) / N),
                     "m_second": float(np.mean(np.abs(Ms[len(Ms) // 2 :])) / N),
                 }
-                np.savez_compressed(
-                    data_dir / f"L{L}_T{T:.2f}_s{seed}.npz",
-                    M=Ms,
-                    absM=np.abs(Ms),
-                    M2=Ms * Ms,
-                    M4=Ms ** 4,
-                    E=Es,
-                    E2=Es * Es,
-                )
             print(f"  L={L}, T={T:.2f} done")
     return runs
 
@@ -489,9 +591,11 @@ def exponents_analysis(agg: dict, tc: float, outdir: Path) -> dict:
         k = int(np.argmax(c))
         alpha_rows.append({"L": L, "Tmax": float(T[k]), "cmax": float(c[k])})
 
+    # beta, gamma 取最大 L 作为主估计
     main_beta = beta_rows[-1]
     main_gamma = gamma_rows[-1]
 
+    # Cmax/N ~ a ln L + b 检验 alpha=0
     logL = np.log(np.array([r["L"] for r in alpha_rows], dtype=float))
     cmax = np.array([r["cmax"] for r in alpha_rows], dtype=float)
     alpha_fit = fit_line(logL, cmax)
@@ -550,7 +654,7 @@ def exponents_analysis(agg: dict, tc: float, outdir: Path) -> dict:
 
 
 def fss_analysis(agg: dict, tc: float, outdir: Path) -> dict:
-    """chi_max ~ L^(gamma/nu), m(Tc) ~ L^(-beta/nu), T_Cmax-Tc ~ L^(-1/nu)。"""
+    """chi_max ~ L^(gamma/nu), m(Tc) ~ L^(-beta/nu), T_Cmax-Tc ~ L^(-1/nu)."""
     T = np.asarray(T_GRID, dtype=float)
     chi_max = []
     m_tc = []
@@ -575,8 +679,7 @@ def fss_analysis(agg: dict, tc: float, outdir: Path) -> dict:
         nu_from_c = -1.0 / fit_t["slope"] if fit_t["slope"] != 0 else float("nan")
     else:
         fit_t = {"slope": float("nan"), "intercept": float("nan"),
-                 "slope_err": float("nan"), "intercept_err": float("nan"),
-                 "r2": float("nan")}
+                 "slope_err": float("nan"), "r2": float("nan")}
         nu_from_c = float("nan")
 
     fig, axes = plt.subplots(1, 3, figsize=(15, 4.3))
@@ -626,6 +729,7 @@ def fss_analysis(agg: dict, tc: float, outdir: Path) -> dict:
 
 def field_collapse(runs_field: dict, tc: float, outdir: Path) -> dict:
     """任务 5：H != 0 的标度函数比较。"""
+    # 目前 field_collapse 只使用 field_m[(T,H)] 的平均值。
     Tvals = T_FIELD
     Hvals = H_FIELD
 
@@ -667,6 +771,7 @@ def field_collapse(runs_field: dict, tc: float, outdir: Path) -> dict:
         "spread_exact": spread_exact,
         "spread_mf": spread_mf,
         "fig6": fig6,
+        "n_exact": len(x_exact),
     }
 
 
@@ -695,7 +800,8 @@ def build_report(
         "磁化率、比热和 Binder 累积量按文中的定义计算。\n\n"
         f"网格：L={L_VALUES}，T=1.90–2.70；2.20–2.35 步长 0.01，其余 0.05。"
         "原始每 sweep 的 M、|M|、M²、M⁴、E、E² 数据保存在 `data/` "
-        "下的压缩 npz 文件中。\n"
+        "下的 CSV 文件中。若对应 CSV 已存在且行数正确，程序会直接读取并跳过"
+        "该组模拟，因此支持断点续算。\n"
     )
     eq = agg[(40, 2.27)]
     lines.append(
@@ -821,6 +927,7 @@ def main() -> None:
     data_dir = Path("data")
 
     print("Collecting data ...")
+    print(f"numba available: {HAS_NUMBA}")
     runs = collect_task1(data_dir)
     agg = aggregate_runs(runs)
 
@@ -844,7 +951,7 @@ def main() -> None:
         for H in H_FIELD:
             vals = []
             for seed in SEEDS:
-                Ms, _ = run_ising(L_FIELD, T, seed, N_EQ, N_MEAS, H)
+                Ms, _ = run_ising_any(L_FIELD, T, seed, N_EQ, N_MEAS, H)
                 vals.append(float(np.mean(Ms) / (L_FIELD * L_FIELD)))
             runs_field[(T, H)] = float(np.mean(vals))
             print(f"  T={T:.2f}, H={H:.2f}, m={runs_field[(T, H)]:.4f}")
